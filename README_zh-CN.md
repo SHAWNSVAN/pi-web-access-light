@@ -17,10 +17,10 @@
 ## 安装
 
 ```bash
-pi install npm:@ssk_dev/pi-web-access-lean
+pi install npm:@shawn-svan/pi-web-access-light
 ```
 
-需要 Pi `>=0.84.1`、Node.js `>=22.19.0`。不要和上游或其他 `pi-web-access` 包装同时安装，否则工具会注册两次。
+需要 Pi `>=0.84.1`、Node.js `>=22.19.0`；普通网页抓取可选本地 [lightpanda](https://github.com/lightpanda-io/browser)（已用 1.0.10 验证）。不要和上游或其他 `pi-web-access` 包装同时安装，否则工具会注册两次。
 
 ## 和上游比
 
@@ -34,6 +34,7 @@ pi install npm:@ssk_dev/pi-web-access-lean
 **新增**：
 
 - **读本地 PDF**：`op: "fetch"` 能直接读本地 PDF（`R:/doc.pdf`、Windows 盘符路径、`file:///...` 和相对路径），上游的 SSRF 防护会拦下这类请求。提取出的 Markdown 保存在本地，并给出页数和字符数。
+- **本地 lightpanda 抓取**：普通单 URL `http(s)` 网页先用本地 `lightpanda` 执行 `fetch --dump markdown --strip-mode clutter --fail-on-http-error --json --dump-max-bytes 3800 --wait-ms 5000 --terminate-ms 15000 <url>` 并设置 `LIGHTPANDA_DISABLE_TELEMETRY=true`，执行前仍走上游 SSRF/域名校验。只有 HTML/XHTML 页面且最终 URL 与请求 URL 一致、无 JSON error 时才取 `content` 作正文；媒体 content-type、重定向、JSON error 或空内容都会回退上游 `fetch_content`，由上游逐跳校验 SSRF。spawn 失败、非零退出、超时/中止（默认 25s，可用 `PI_WEB_ACCESS_LIGHTPANDA_TIMEOUT_MS` 覆盖）或输出为空也会回退。仅在上游 fetch 配置默认模式为 readable 且 `maxInlineContentChars >= 3800` 时启用。GitHub、YouTube、PDF、图片/视频直链、批量抓取和带附加参数的调用仍走上游。二进制优先取 `PI_WEB_ACCESS_LIGHTPANDA_BIN`，其次 `~/.local/bin/lightpanda`，最后 `PATH` 里的 `lightpanda`。
 - **参数容错**：漏传 `op` 时按无歧义的字段推断（`responseId`、`url`/`urls`、`claim`、`query`/`queries`，只有 `input` 时按 URL/PDF 路径还是普通文本区分）。`input` 传成对象时自动转成 JSON 字符串；放在顶层的上游字段会合并进 `input`，和 `input` 里的值冲突时直接报错，不会悄悄丢掉。
 
 ## 用法
@@ -61,7 +62,7 @@ pi install npm:@ssk_dev/pi-web-access-lean
 
 | 版本 | 构成 | 合计 |
 | --- | --- | ---: |
-| Lean `@ssk_dev/pi-web-access-lean@0.49.0` | `web_access` (153) | **153** |
+| Lean `@shawn-svan/pi-web-access-light@0.49.0` | `web_access` (153) | **153** |
 | 上游 `pi-web-access@0.49.0` | `web_search` (337) + `source_check` (225) + `fetch_content` (372) + `get_search_content` (227) | **1,161** |
 
 <sub>测量方式：Pi 1.4.0，每个版本在独立的临时进程里测，工作目录和配置都是空的。不计内置工具、Skills、上下文文件、会话历史、用户消息、其他扩展、运行时 UI 和 Slash Commands；计入 `before_agent_start` 注入的内容。Token 按 `ceil(字符数 / 4)` 估算，不是实际计费值。</sub>

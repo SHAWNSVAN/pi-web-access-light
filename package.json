@@ -1,5 +1,5 @@
 {
-  "name": "@ssk_dev/pi-web-access-lean",
+  "name": "@shawn-svan/pi-web-access-light",
   "version": "0.49.0",
   "type": "module",
   "description": "Lean Pi version of pi-web-access: full web search, source checks and page fetching through one compact tool, plus local PDF reading.",
@@ -10,11 +10,11 @@
   "author": "kunkun9527",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kunkun9527/pi-web-access-lean.git"
+    "url": "git+https://github.com/SHAWNSVAN/pi-web-access-light.git"
   },
-  "homepage": "https://github.com/kunkun9527/pi-web-access-lean#readme",
+  "homepage": "https://github.com/SHAWNSVAN/pi-web-access-light#readme",
   "bugs": {
-    "url": "https://github.com/kunkun9527/pi-web-access-lean/issues"
+    "url": "https://github.com/SHAWNSVAN/pi-web-access-light/issues"
   },
   "keywords": [
     "pi-package",

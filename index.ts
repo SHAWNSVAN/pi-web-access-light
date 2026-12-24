@@ -1,15 +1,23 @@
 // pi-web-access-lean: one provider-facing facade over the full pi-web-access runtime.
 // Detailed operation schemas stay local and are disclosed only through `help`.
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type {
   ExtensionAPI,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { parseGitHubUrl } from "pi-web-access/github-extract.ts";
+import { parseGitHubIssuePrUrl } from "pi-web-access/github-issue-pr.ts";
 import webAccess from "pi-web-access/index.ts";
-import { extractPDFToMarkdown, loadPDFConfig } from "pi-web-access/pdf-extract.ts";
+import { extractPDFToMarkdown, isPDF, loadPDFConfig } from "pi-web-access/pdf-extract.ts";
+import { loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl } from "pi-web-access/ssrf-protection.ts";
+import { generateId, holdResults, releaseResults, storeFetchedContentResult } from "pi-web-access/storage.ts";
+import { getMaxInlineContentChars, loadConfig, resolveFetchModeConfig } from "pi-web-access/web-tool-core.ts";
+import { isYouTubeURL } from "pi-web-access/youtube-extract.ts";
 import { Type } from "typebox";
 const COLLAPSED_DISPLAY_SERVICE = Symbol.for(
   "@local/pi-collapsed-tools.display-service.v1",
@@ -364,12 +372,232 @@ async function executeLocalPDF(
   }
 }
 
+const LIGHTPANDA_ARGS = [
+  "fetch",
+  "--dump", "markdown",
+  "--strip-mode", "clutter",
+  "--fail-on-http-error",
+  "--json",
+  "--dump-max-bytes", "3800",
+  "--wait-ms", "5000",
+  "--terminate-ms", "15000",
+] as const;
+const LIGHTPANDA_TIMEOUT_MS = 25_000;
+const LIGHTPANDA_MAX_BUFFER = 1024 * 1024;
+const HTML_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
+const DIRECT_MEDIA_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp", ".ico", ".tiff", ".tif",
+  ".mp4", ".m4v", ".mov", ".webm", ".avi", ".mkv", ".mpeg", ".mpg", ".wmv", ".flv", ".3gp", ".3gpp",
+]);
+
+type LightpandaJson = {
+  url?: unknown;
+  title?: unknown;
+  headers?: unknown;
+  content?: unknown;
+  error?: unknown;
+};
+type StoredFetchResult = ReturnType<typeof storeFetchedContentResult>;
+
+function resolveLightpandaTimeout(): number {
+  const raw = process.env.PI_WEB_ACCESS_LIGHTPANDA_TIMEOUT_MS?.trim();
+  if (!raw) return LIGHTPANDA_TIMEOUT_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : LIGHTPANDA_TIMEOUT_MS;
+}
+
+function lightpandaConfigAllows(): boolean {
+  try {
+    const config = loadConfig();
+    const mode = resolveFetchModeConfig(config);
+    return mode.defaultMode === "readable"
+      && mode.allowedModes.includes("readable")
+      && getMaxInlineContentChars(config) >= 3800;
+  } catch {
+    return false;
+  }
+}
+
+function resolveLightpandaBin(): string {
+  const override = process.env.PI_WEB_ACCESS_LIGHTPANDA_BIN?.trim();
+  if (override) return override;
+  const local = join(homedir(), ".local", "bin", "lightpanda");
+  if (existsSync(local)) return local;
+  return "lightpanda";
+}
+
+function isLightpandaEligible(parsed: Record<string, unknown>): boolean {
+  const keys = Object.keys(parsed);
+  if (keys.length !== 1 || keys[0] !== "url" || typeof parsed.url !== "string") return false;
+  const rawUrl = parsed.url;
+  if (!/^https?:\/\//i.test(rawUrl)) return false;
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (parseGitHubUrl(rawUrl) || parseGitHubIssuePrUrl(rawUrl) || isYouTubeURL(rawUrl).isYouTube || isPDF(rawUrl)) return false;
+  return !DIRECT_MEDIA_EXTENSIONS.has(extname(url.pathname).toLowerCase());
+}
+
+async function passesLightpandaValidation(url: string): Promise<boolean> {
+  try {
+    const ssrf = loadSsrfConfig();
+    const domainPolicy = loadFetchContentDomainPolicy();
+    await validateRemoteUrl(url, {
+      allowRanges: ssrf.allowRanges,
+      trustEnvProxy: ssrf.trustEnvProxy,
+      domainPolicy,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function runLightpanda(bin: string, url: string, signal?: AbortSignal): Promise<LightpandaJson | null> {
+  return new Promise((resolveRun) => {
+    try {
+      execFile(
+        bin,
+        [...LIGHTPANDA_ARGS, url],
+        {
+          encoding: "utf8",
+          timeout: resolveLightpandaTimeout(),
+          maxBuffer: LIGHTPANDA_MAX_BUFFER,
+          env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: "true" },
+          ...(signal ? { signal } : {}),
+        },
+        (error, stdout) => {
+          if (error) {
+            resolveRun(null);
+            return;
+          }
+          const raw = typeof stdout === "string" ? stdout.trim() : "";
+          if (!raw) {
+            resolveRun(null);
+            return;
+          }
+          try {
+            const parsed: unknown = JSON.parse(raw);
+            resolveRun(isRecord(parsed) ? parsed : null);
+          } catch {
+            resolveRun(null);
+          }
+        },
+      );
+    } catch {
+      resolveRun(null);
+    }
+  });
+}
+
+function lightpandaTitle(markdown: string, url: string): string {
+  const heading = markdown.split(/\r?\n/, 20).find((line) => /^#{1,6}\s+\S/.test(line));
+  return heading ? heading.replace(/^#{1,6}\s+/, "").trim() : url;
+}
+
+function lightpandaContentType(headers: unknown): string {
+  if (!Array.isArray(headers)) return "";
+  for (const header of headers) {
+    if (!isRecord(header)) continue;
+    if (typeof header.name === "string" && header.name.toLowerCase() === "content-type" && typeof header.value === "string") {
+      return header.value.split(";", 1)[0].trim().toLowerCase();
+    }
+  }
+  return "";
+}
+
+function acceptsLightpandaJson(url: string, json: LightpandaJson): { markdown: string; title: string } | undefined {
+  if (json.error) return undefined;
+  if (typeof json.content !== "string") return undefined;
+  const markdown = json.content.trim();
+  if (!markdown) return undefined;
+  if (typeof json.url !== "string" || !json.url) return undefined;
+  let finalUrl: URL;
+  try {
+    finalUrl = new URL(json.url);
+  } catch {
+    return undefined;
+  }
+  if (finalUrl.href !== new URL(url).href) return undefined;
+  if (!HTML_CONTENT_TYPES.has(lightpandaContentType(json.headers))) return undefined;
+  const title = typeof json.title === "string" && json.title.trim() ? json.title.trim() : lightpandaTitle(markdown, url);
+  return { markdown, title };
+}
+
+function buildLightpandaResult(url: string, markdown: string, title: string, publish: (data: StoredFetchResult) => void) {
+  const responseId = generateId();
+  const entry = { url, title, content: markdown, error: null };
+  const stored = storeFetchedContentResult(responseId, {
+    id: responseId,
+    type: "fetch",
+    timestamp: Date.now(),
+    urls: [entry],
+  });
+  publish(stored);
+  const hint = `\n---\nFull content is stored as responseId "${responseId}". Use get_search_content({ responseId: "${responseId}", urlIndex: 0, offset: 0 }) to retrieve it.`;
+  return {
+    content: [
+      { type: "text" as const, text: markdown },
+      { type: "text" as const, text: hint },
+    ],
+    structuredContent: {
+      responseId,
+      urls: [{ url, title, content: markdown, error: null }],
+    },
+    details: {
+      urls: [url],
+      urlCount: 1,
+      successful: 1,
+      totalChars: markdown.length,
+      title,
+      responseId,
+      truncated: false,
+      hasImage: false,
+      imageCount: 0,
+      mode: "readable",
+    },
+  };
+}
+
+async function tryLightpandaFetch(
+  url: string,
+  signal: AbortSignal | undefined,
+  publish: (data: StoredFetchResult) => void,
+) {
+  if (signal?.aborted) return undefined;
+  if (!lightpandaConfigAllows()) return undefined;
+  if (!(await passesLightpandaValidation(url))) return undefined;
+  if (signal?.aborted) return undefined;
+  const json = await runLightpanda(resolveLightpandaBin(), url, signal);
+  if (!json || signal?.aborted) return undefined;
+  const accepted = acceptsLightpandaJson(url, json);
+  if (!accepted) return undefined;
+  return buildLightpandaResult(url, accepted.markdown, accepted.title, publish);
+}
+
 export function createWebAccessFacade(
   upstream: UpstreamExtension = webAccess,
 ): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI): void => {
     const tools = new Map<string, CapturedTool>();
     upstream(capturePi(pi, tools));
+    const ownedResults = new Set<string>();
+    const publishResult = (data: StoredFetchResult): void => {
+      if (!ownedResults.has(data.id)) {
+        ownedResults.add(data.id);
+        holdResults([data.id]);
+      }
+      pi.appendEntry("web-search-results", data);
+    };
+    pi.on("session_shutdown", () => {
+      if (ownedResults.size === 0) return;
+      releaseResults(ownedResults);
+      ownedResults.clear();
+    });
     const facadeTool: ToolDefinition<typeof FACADE_PARAMETERS, unknown, unknown> = {
       name: "web_access",
       label: "Web Access",
@@ -394,10 +622,16 @@ export function createWebAccessFacade(
           throw new Error(`web_access operation is not implemented: ${params.op}`);
         }
         const parsed = parseInput(params.input ?? "", route.inputName);
-        if (params.op === "fetch" && typeof parsed.url === "string") {
-          const localPdf = resolveLocalPDF(parsed.url);
-          if (localPdf) {
-            return executeLocalPDF(parsed.url, localPdf, parsed, signal);
+        if (params.op === "fetch") {
+          if (typeof parsed.url === "string") {
+            const localPdf = resolveLocalPDF(parsed.url);
+            if (localPdf) {
+              return executeLocalPDF(parsed.url, localPdf, parsed, signal);
+            }
+          }
+          if (isLightpandaEligible(parsed)) {
+            const result = await tryLightpandaFetch(parsed.url as string, signal, publishResult);
+            if (result) return withFacadeHints(result);
           }
         }
         const tool = tools.get(route.toolName);

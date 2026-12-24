@@ -14,6 +14,24 @@
       ],
       "pi-web-access/pdf-extract.ts": [
         "./tests/types/pi-web-access-pdf.d.ts"
+      ],
+      "pi-web-access/github-extract.ts": [
+        "./tests/types/pi-web-access-github.d.ts"
+      ],
+      "pi-web-access/github-issue-pr.ts": [
+        "./tests/types/pi-web-access-github-issue-pr.d.ts"
+      ],
+      "pi-web-access/youtube-extract.ts": [
+        "./tests/types/pi-web-access-youtube.d.ts"
+      ],
+      "pi-web-access/ssrf-protection.ts": [
+        "./tests/types/pi-web-access-ssrf.d.ts"
+      ],
+      "pi-web-access/storage.ts": [
+        "./tests/types/pi-web-access-storage.d.ts"
+      ],
+      "pi-web-access/web-tool-core.ts": [
+        "./tests/types/pi-web-access-web-tool-core.d.ts"
       ]
     }
   },

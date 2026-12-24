@@ -4,7 +4,7 @@
 
 **Search, check and fetch the web from Pi, through one small tool.**
 
-[简体中文](https://github.com/kunkun9527/pi-web-access-lean/blob/main/README_zh-CN.md) · Full setup: [My Lean Pi Setup](https://github.com/kunkun9527/my-lean-pi-setup)
+[简体中文](https://github.com/SHAWNSVAN/pi-web-access-light/blob/main/README_zh-CN.md) · Full setup: [My Lean Pi Setup](https://github.com/kunkun9527/my-lean-pi-setup)
 
 </div>
 
@@ -17,10 +17,10 @@ A lean version of [`pi-web-access`](https://github.com/nicobailon/pi-web-access)
 ## Install
 
 ```bash
-pi install npm:@ssk_dev/pi-web-access-lean
+pi install npm:@shawn-svan/pi-web-access-light
 ```
 
-Requires Pi `>=0.84.1` and Node.js `>=22.19.0`. Don't install it alongside upstream or another `pi-web-access` wrapper, or the tools get registered twice.
+Requires Pi `>=0.84.1`, Node.js `>=22.19.0`, and optionally local [lightpanda](https://github.com/lightpanda-io/browser) (tested with 1.0.10) for plain page fetches. Don't install it alongside upstream or another `pi-web-access` wrapper, or the tools get registered twice.
 
 ## Compared with upstream
 
@@ -34,6 +34,7 @@ Requires Pi `>=0.84.1` and Node.js `>=22.19.0`. Don't install it alongside upstr
 **Added**:
 
 - **Local PDFs**: `op: "fetch"` reads local PDF files (`R:/doc.pdf`, Windows paths, `file:///...` and relative paths), which upstream's SSRF guard blocks. The extracted Markdown is saved locally with page and character counts.
+- **Local lightpanda fetch**: plain single-URL `http(s)` fetches use local `lightpanda` with `fetch --dump markdown --strip-mode clutter --fail-on-http-error --json --dump-max-bytes 3800 --wait-ms 5000 --terminate-ms 15000 <url>` with `LIGHTPANDA_DISABLE_TELEMETRY=true` after upstream SSRF/domain validation. The JSON `content` is returned only for HTML/XHTML pages whose final URL matches the requested URL with no error; media content types, redirects, JSON errors, or empty content fall back to upstream `fetch_content` for per-hop SSRF validation. Any spawn error, non-zero exit, timeout/abort (default 25s, override with `PI_WEB_ACCESS_LIGHTPANDA_TIMEOUT_MS`), or empty output also falls back upstream. It runs only when upstream fetch config defaults to readable mode and `maxInlineContentChars >= 3800`. GitHub, YouTube, PDFs, image/video links, batches, and calls with extra options stay on upstream. The binary is `PI_WEB_ACCESS_LIGHTPANDA_BIN`, then `~/.local/bin/lightpanda`, then `lightpanda` on `PATH`.
 - **Forgiving arguments**: a missing `op` is inferred from unambiguous fields (`responseId`, `url`/`urls`, `claim`, `query`/`queries`, or a bare URL/PDF path versus plain text). An object `input` is serialized, and upstream fields placed at the top level are merged into `input`; a field that disagrees with `input` is rejected, never silently dropped.
 
 ## Usage
@@ -61,7 +62,7 @@ With only this extension enabled, what the model reads on every turn:
 
 | Variant | Breakdown | Total |
 | --- | --- | ---: |
-| Lean `@ssk_dev/pi-web-access-lean@0.49.0` | `web_access` (153) | **153** |
+| Lean `@shawn-svan/pi-web-access-light@0.49.0` | `web_access` (153) | **153** |
 | Upstream `pi-web-access@0.49.0` | `web_search` (337) + `source_check` (225) + `fetch_content` (372) + `get_search_content` (227) | **1,161** |
 
 <sub>Method: Pi 1.4.0, each variant measured in its own temporary process with an empty working directory and configuration. Built-in tools, skills, context files, session history, user messages, other extensions, runtime UI and slash commands are not counted; `before_agent_start` additions are. Tokens are estimated as `ceil(characters / 4)`, not billed tokens.</sub>

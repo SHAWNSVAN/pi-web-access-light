@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 function makePdf(pageCount = 5) {
   const pageObjectStart = 3;
   const contentObjectStart = pageObjectStart + pageCount;
@@ -36,21 +38,88 @@ function makePdf(pageCount = 5) {
 const fixturePath = join(mkdtempSync(join(tmpdir(), "pi-web-access-lean-")), "fixture.pdf");
 writeFileSync(fixturePath, makePdf());
 
+const fakeLightpandaPath = join(mkdtempSync(join(tmpdir(), "fake-lightpanda-")), "fake-lightpanda.mjs");
+writeFileSync(fakeLightpandaPath, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const log = process.env.FAKE_LIGHTPANDA_LOG;
+if (log) writeFileSync(log, JSON.stringify(process.argv.slice(2)));
+const envLog = process.env.FAKE_LIGHTPANDA_ENV_LOG;
+if (envLog) writeFileSync(envLog, process.env.LIGHTPANDA_DISABLE_TELEMETRY ?? "");
+const url = process.argv[process.argv.length - 1];
+const behavior = process.env.FAKE_LIGHTPANDA_BEHAVIOR ?? "success";
+const htmlHeaders = [{ name: "content-type", value: "text/html; charset=utf-8" }];
+if (behavior === "fail") {
+  process.stdout.write(JSON.stringify({ url, headers: htmlHeaders, content: "# failed fetch\\n", error: null }));
+  process.exit(22);
+}
+if (behavior === "empty") {
+  process.stdout.write("   \\n");
+  process.exit(0);
+}
+if (behavior === "hang") {
+  setInterval(() => {}, 1000);
+} else if (behavior === "json-error") {
+  process.stdout.write(JSON.stringify({ url, headers: htmlHeaders, content: "# error", error: "boom" }));
+} else if (behavior === "image") {
+  process.stdout.write(JSON.stringify({ url, headers: [{ name: "Content-Type", value: "image/png" }], content: "# image" }));
+} else if (behavior === "redirect") {
+  process.stdout.write(JSON.stringify({ url: "https://93.184.216.34/moved", headers: htmlHeaders, content: "# moved" }));
+} else {
+  process.stdout.write(JSON.stringify({
+    url,
+    title: "Fake Page",
+    headers: htmlHeaders,
+    content: "\\n# Fake Page\\n\\nFetched body.\\n",
+    error: null,
+  }));
+}
+`);
+chmodSync(fakeLightpandaPath, 0o755);
+
+function freshLightpandaLog() {
+  return join(mkdtempSync(join(tmpdir(), "fake-lightpanda-log-")), "argv.json");
+}
+
+function readSpawnLog(log) {
+  return existsSync(log) ? JSON.parse(readFileSync(log, "utf8")) : null;
+}
+
+async function withEnv(vars, run) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(vars)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 import { createJiti } from "jiti";
 
-const jiti = createJiti(import.meta.url, { moduleCache: false });
+const jiti = createJiti(import.meta.url, { moduleCache: true });
 const extensionModule = await jiti.import("../index.ts");
 const extension = extensionModule.default ?? extensionModule;
 const { createWebAccessFacade } = extensionModule;
+const storage = await jiti.import("pi-web-access/storage.ts");
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
 function createPi() {
   const tools = [];
   const handlers = new Map();
+  const entries = [];
   const noOp = () => undefined;
   const pi = new Proxy(
     {
       tools,
       handlers,
+      entries,
       registerTool(tool) {
         tools.push(tool);
       },
@@ -58,6 +127,9 @@ function createPi() {
         const listeners = handlers.get(event) ?? [];
         listeners.push(handler);
         handlers.set(event, listeners);
+      },
+      appendEntry(customType, data) {
+        entries.push({ type: "custom", customType, data });
       },
       registerCommand: noOp,
       registerShortcut: noOp,
@@ -68,7 +140,6 @@ function createPi() {
       getActiveTools: () => [],
       getAllTools: () => [],
       setActiveTools: noOp,
-      appendEntry: noOp,
       sendMessage: noOp,
       events: { on: noOp, emit: noOp },
     },
@@ -146,7 +217,7 @@ test("search shorthand forwards the original execution context", async () => {
 test("routes check, fetch, and get shorthands to their upstream tools", async () => {
   const cases = [
     ["check", "source_check", "Claim to verify", { claim: "Claim to verify" }],
-    ["fetch", "fetch_content", "https://example.com", { url: "https://example.com" }],
+    ["fetch", "fetch_content", "https://github.com/acme/widgets", { url: "https://github.com/acme/widgets" }],
     ["get", "get_search_content", "response-7", { responseId: "response-7" }],
   ];
 
@@ -404,7 +475,7 @@ test("rewrites upstream retrieval hints to the facade call", async () => {
   };
   const pi = createPi();
   createWebAccessFacade(upstream)(pi);
-  const result = await facadeTool(pi).execute("call-hint", { op: "fetch", input: "https://example.com" });
+  const result = await facadeTool(pi).execute("call-hint", { op: "fetch", input: "https://github.com/acme/widgets" });
   assert.equal(result.content[0].text,
     'Use web_access({ op: "get", input: \'{"responseId":"r-1","urlIndex":0,"offset":0,"limit":30000}\' }) for the next slice. Enable web_access op "get" to retrieve more.');
   assert.deepEqual(result.content[1], { type: "image", data: "x" });
@@ -422,7 +493,7 @@ test("rewrites upstream 404 guidance to facade operations", async () => {
   };
   const pi = createPi();
   createWebAccessFacade(upstream)(pi);
-  const result = await facadeTool(pi).execute("call-404", { op: "fetch", input: "https://example.com/gone" });
+  const result = await facadeTool(pi).execute("call-404", { op: "fetch", input: "https://github.com/acme/widgets" });
   assert.equal(result.content[0].text,
     'Error: HTTP 404\n\nThe page may have moved or been renamed. Use web_access op "search" to find the current URL, then retry web_access op "fetch" with it.');
 });
@@ -439,9 +510,435 @@ test("leaves fetched page text that mentions the upstream tool unchanged", async
   };
   const pi = createPi();
   createWebAccessFacade(upstream)(pi);
-  const result = await facadeTool(pi).execute("call-page", { op: "fetch", input: "https://example.com" });
+  const result = await facadeTool(pi).execute("call-page", { op: "fetch", input: "https://github.com/acme/widgets" });
   assert.equal(result.content[0].text,
     `${page}\n\n---\nUse web_access({ op: "get", input: '{"responseId":"r-2","urlIndex":0,"offset":10}' }) for the next slice.`);
+});
+
+test("plain single-URL fetch uses lightpanda and returns a stored result", async () => {
+  const log = freshLightpandaLog();
+  const envLog = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const calls = [];
+  const upstream = (pi) => {
+    pi.registerTool({
+      name: "fetch_content",
+      async execute(...args) {
+        calls.push(args);
+        return { content: [{ type: "text", text: "upstream result" }] };
+      },
+    });
+  };
+  const pi = createPi();
+  createWebAccessFacade(upstream)(pi);
+  const signal = new AbortController().signal;
+  const onUpdate = () => undefined;
+  const context = { cwd: "C:/work" };
+  const url = "https://93.184.216.34/article";
+
+  const result = await withEnv({
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_ENV_LOG: envLog,
+    FAKE_LIGHTPANDA_BEHAVIOR: "success",
+  }, () => facadeTool(pi).execute(
+    "call-lightpanda",
+    { op: "fetch", input: url },
+    signal,
+    onUpdate,
+    context,
+  ));
+
+  assert.equal(calls.length, 0);
+  assert.equal(readFileSync(envLog, "utf8"), "true");
+  assert.deepEqual(readSpawnLog(log), [
+    "fetch",
+    "--dump", "markdown",
+    "--strip-mode", "clutter",
+    "--fail-on-http-error",
+    "--json",
+    "--dump-max-bytes", "3800",
+    "--wait-ms", "5000",
+    "--terminate-ms", "15000",
+    url,
+  ]);
+  assert.equal(result.content[0].text, "# Fake Page\n\nFetched body.");
+  const responseId = result.details.responseId;
+  assert.match(responseId, /^[a-z0-9]+$/);
+  assert.equal(result.content[1].text,
+    `\n---\nFull content is stored as responseId "${responseId}". Use web_access({ op: "get", input: '{"responseId":"${responseId}","urlIndex":0,"offset":0}' }) to retrieve it.`);
+  assert.deepEqual(result.details.urls, [url]);
+  assert.equal(result.details.urlCount, 1);
+  assert.equal(result.details.successful, 1);
+  assert.equal(result.details.totalChars, result.content[0].text.length);
+});
+
+test("lightpanda failures fall back to upstream fetch_content with original arguments", async () => {
+  const url = "https://93.184.216.34/article";
+  const cases = [
+    ["nonzero exit", { PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_BEHAVIOR: "fail" }, true],
+    ["empty stdout", { PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_BEHAVIOR: "empty" }, true],
+    ["timeout", { PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_BEHAVIOR: "hang", PI_WEB_ACCESS_LIGHTPANDA_TIMEOUT_MS: "100" }, true],
+    ["missing binary", { PI_WEB_ACCESS_LIGHTPANDA_BIN: join(tmpdir(), "no-such-lightpanda-binary") }, false],
+  ];
+
+  for (const [name, env, shouldSpawn] of cases) {
+    const log = freshLightpandaLog();
+    const calls = [];
+    const upstreamResult = {
+      content: [{ type: "text", text: 'Use get_search_content({ responseId: "r-9", urlIndex: 0, offset: 0 }) for the next slice.' }],
+      details: { responseId: "r-9" },
+    };
+    const upstream = (pi) => {
+      pi.registerTool({
+        name: "fetch_content",
+        async execute(...args) {
+          calls.push(args);
+          return upstreamResult;
+        },
+      });
+    };
+    const pi = createPi();
+    createWebAccessFacade(upstream)(pi);
+    const signal = new AbortController().signal;
+    const onUpdate = () => undefined;
+    const context = { cwd: "C:/work" };
+
+    const result = await withEnv({ ...env, FAKE_LIGHTPANDA_LOG: log }, () => facadeTool(pi).execute(
+      "call-fallback",
+      { op: "fetch", input: url },
+      signal,
+      onUpdate,
+      context,
+    ));
+
+    assert.equal(calls.length, 1, name);
+    assert.deepEqual(calls[0], ["call-fallback", { url }, signal, onUpdate, context], name);
+    assert.equal(result.content[0].text,
+      'Use web_access({ op: "get", input: \'{"responseId":"r-9","urlIndex":0,"offset":0}\' }) for the next slice.', name);
+    assert.deepEqual(result.details, { responseId: "r-9" }, name);
+    assert.equal(readSpawnLog(log) !== null, shouldSpawn, name);
+  }
+});
+
+test("lightpanda JSON media content, redirects, and errors fall back to upstream", async () => {
+  const url = "https://93.184.216.34/article";
+  const cases = [
+    ["extensionless image content-type", { url: "https://93.184.216.34/media/123", behavior: "image" }],
+    ["redirected final URL", { url, behavior: "redirect" }],
+    ["JSON error", { url, behavior: "json-error" }],
+  ];
+
+  for (const [name, entry] of cases) {
+    const log = freshLightpandaLog();
+    const calls = [];
+    const upstream = (pi) => {
+      pi.registerTool({
+        name: "fetch_content",
+        async execute(...args) {
+          calls.push(args);
+          return { content: [{ type: "text", text: `upstream ${name}` }] };
+        },
+      });
+    };
+    const pi = createPi();
+    createWebAccessFacade(upstream)(pi);
+
+    const result = await withEnv({
+      PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+      FAKE_LIGHTPANDA_LOG: log,
+      FAKE_LIGHTPANDA_BEHAVIOR: entry.behavior,
+    }, () => facadeTool(pi).execute(
+      "call-json-fallback",
+      { op: "fetch", input: entry.url },
+      undefined,
+      undefined,
+      { cwd: "C:/work" },
+    ));
+
+    assert.equal(result.content[0].text, `upstream ${name}`, name);
+    assert.equal(calls.length, 1, name);
+    assert.deepEqual(calls[0][1], { url: entry.url }, name);
+    assert.ok(readSpawnLog(log), name);
+  }
+});
+
+test("lightpanda is gated by upstream readable fetch mode and inline content cap", () => {
+  const cases = [
+    ["default readable", null, true],
+    ["non-readable default", { fetch: { defaultMode: "raw" } }, false],
+    ["readable not allowed", { fetch: { defaultMode: "readable", allowedModes: ["raw"] } }, false],
+    ["inline cap below 3800", { maxInlineContentChars: 3799 }, false],
+    ["readable with cap 3800", { fetch: { defaultMode: "readable", allowedModes: ["readable", "raw"] }, maxInlineContentChars: 3800 }, true],
+  ];
+
+  for (const [name, config, enabled] of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "web-access-config-"));
+    if (config) writeFileSync(join(dir, "web-search.json"), JSON.stringify(config));
+    const log = freshLightpandaLog();
+    const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+    const script = `
+import { createJiti } from "jiti";
+const jiti = createJiti(process.cwd() + "/config-test.mjs", { moduleCache: false });
+const mod = await jiti.import("./index.ts");
+const tools = [];
+const calls = [];
+const noop = () => undefined;
+const pi = new Proxy({ tools, registerTool(t) { tools.push(t); }, on: noop, appendEntry: noop, registerCommand: noop, registerShortcut: noop, registerMessageRenderer: noop, registerProvider: noop, registerFlag: noop, getFlag: () => undefined, getActiveTools: () => [], getAllTools: () => [], setActiveTools: noop, sendMessage: noop, events: { on: noop, emit: noop } }, { get(t, p) { return p in t ? t[p] : noop; } });
+mod.createWebAccessFacade((p) => p.registerTool({ name: "fetch_content", async execute(...args) { calls.push(args); return { content: [{ type: "text", text: "upstream" }], details: {} }; } }))(pi);
+const tool = tools.find((t) => t.name === "web_access");
+const result = await tool.execute("call", { op: "fetch", input: "https://93.184.216.34/article" }, undefined, undefined, { cwd: process.cwd() });
+process.stdout.write(JSON.stringify({ upstreamCalls: calls.length, text: result.content[0].text }));
+`;
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: dir,
+        PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+        PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+        FAKE_LIGHTPANDA_LOG: log,
+        FAKE_LIGHTPANDA_BEHAVIOR: "success",
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(existsSync(log), enabled, name);
+    assert.equal(result.upstreamCalls, enabled ? 0 : 1, name);
+    assert.equal(result.text, enabled ? "# Fake Page\n\nFetched body." : "upstream", name);
+  }
+});
+
+test("aborted signal falls back to upstream without spawning lightpanda", async () => {
+  const log = freshLightpandaLog();
+  const calls = [];
+  const upstream = (pi) => {
+    pi.registerTool({
+      name: "fetch_content",
+      async execute(...args) {
+        calls.push(args);
+        return { content: [{ type: "text", text: "aborted" }] };
+      },
+    });
+  };
+  const pi = createPi();
+  createWebAccessFacade(upstream)(pi);
+  const controller = new AbortController();
+  controller.abort();
+
+  await withEnv({ PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_LOG: log }, () => facadeTool(pi).execute(
+    "call-abort",
+    { op: "fetch", input: "https://93.184.216.34/article" },
+    controller.signal,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][2], controller.signal);
+  assert.equal(readSpawnLog(log), null);
+});
+
+test("aborting a running lightpanda fetch falls back to upstream", async () => {
+  const log = freshLightpandaLog();
+  const calls = [];
+  const upstream = (pi) => {
+    pi.registerTool({
+      name: "fetch_content",
+      async execute(...args) {
+        calls.push(args);
+        return { content: [{ type: "text", text: "aborted fallback" }] };
+      },
+    });
+  };
+  const pi = createPi();
+  createWebAccessFacade(upstream)(pi);
+  const controller = new AbortController();
+
+  const pending = withEnv({
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_BEHAVIOR: "hang",
+  }, () => facadeTool(pi).execute(
+    "call-abort-running",
+    { op: "fetch", input: "https://93.184.216.34/article" },
+    controller.signal,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+  for (let attempt = 0; attempt < 100 && !existsSync(log); attempt++) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+  }
+  controller.abort();
+  const result = await pending;
+
+  assert.equal(readSpawnLog(log) !== null, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][2], controller.signal);
+  assert.equal(calls[0][2].aborted, true);
+  assert.equal(result.content[0].text, "aborted fallback");
+});
+
+test("special URLs and extra fetch options stay on upstream without spawning lightpanda", async () => {
+  const cases = [
+    ["github repo", { url: "https://github.com/acme/widgets" }],
+    ["github issue", { url: "https://github.com/acme/widgets/issues/12" }],
+    ["github pull", { url: "https://github.com/acme/widgets/pull/34" }],
+    ["youtube", { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }],
+    ["pdf", { url: "https://93.184.216.34/doc.pdf" }],
+    ["image", { url: "https://93.184.216.34/pic.png" }],
+    ["video", { url: "https://93.184.216.34/clip.mp4" }],
+    ["batch", { urls: ["https://93.184.216.34/a", "https://93.184.216.34/b"] }],
+    ["mode raw", { url: "https://93.184.216.34/a", mode: "raw" }],
+    ["auth", { url: "https://93.184.216.34/a", auth: true }],
+    ["redirects", { url: "https://93.184.216.34/a", redirects: "same-origin" }],
+    ["forceClone", { url: "https://93.184.216.34/a", forceClone: true }],
+    ["prompt", { url: "https://93.184.216.34/a", prompt: "question" }],
+    ["fields", { url: "https://93.184.216.34/a", fields: { name: "text" } }],
+  ];
+
+  for (const [name, params] of cases) {
+    const log = freshLightpandaLog();
+    const calls = [];
+    const upstream = (pi) => {
+      pi.registerTool({
+        name: "fetch_content",
+        async execute(...args) {
+          calls.push(args);
+          return { content: [{ type: "text", text: `upstream ${name}` }] };
+        },
+      });
+    };
+    const pi = createPi();
+    createWebAccessFacade(upstream)(pi);
+
+    const result = await withEnv({ PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_LOG: log }, () => facadeTool(pi).execute(
+      "call-special",
+      { op: "fetch", input: JSON.stringify(params) },
+      undefined,
+      undefined,
+      { cwd: "C:/work" },
+    ));
+
+    assert.equal(result.content[0].text, `upstream ${name}`, name);
+    assert.equal(calls.length, 1, name);
+    assert.deepEqual(calls[0][1], params, name);
+    assert.equal(readSpawnLog(log), null, name);
+  }
+});
+
+test("SSRF validation failures stay on upstream without spawning lightpanda", async () => {
+  for (const url of ["http://127.0.0.1/secret", "http://localhost/secret"]) {
+    const log = freshLightpandaLog();
+    const calls = [];
+    const upstream = (pi) => {
+      pi.registerTool({
+        name: "fetch_content",
+        async execute(...args) {
+          calls.push(args);
+          return { content: [{ type: "text", text: "blocked internal" }], details: { error: "blocked internal" } };
+        },
+      });
+    };
+    const pi = createPi();
+    createWebAccessFacade(upstream)(pi);
+
+    const result = await withEnv({ PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath, FAKE_LIGHTPANDA_LOG: log }, () => facadeTool(pi).execute(
+      "call-ssrf",
+      { op: "fetch", input: url },
+      undefined,
+      undefined,
+      { cwd: "C:/work" },
+    ));
+
+    assert.equal(result.content[0].text, "blocked internal", url);
+    assert.equal(calls.length, 1, url);
+    assert.deepEqual(calls[0][1], { url }, url);
+    assert.equal(readSpawnLog(log), null, url);
+  }
+});
+
+test("lightpanda results are retrievable through the real facade get operation", async () => {
+  const log = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const pi = createPi();
+  extension(pi);
+  const url = "https://93.184.216.34/article";
+  const env = {
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_BEHAVIOR: "success",
+  };
+
+  const fetched = await withEnv(env, () => facadeTool(pi).execute(
+    "call-fetch",
+    { op: "fetch", input: url },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+  assert.deepEqual(readSpawnLog(log), [
+    "fetch",
+    "--dump", "markdown",
+    "--strip-mode", "clutter",
+    "--fail-on-http-error",
+    "--json",
+    "--dump-max-bytes", "3800",
+    "--wait-ms", "5000",
+    "--terminate-ms", "15000",
+    url,
+  ]);
+  const journal = pi.entries.filter((entry) => entry.type === "custom" && entry.customType === "web-search-results");
+  assert.equal(journal.length, 1);
+  assert.equal(journal[0].data.id, fetched.details.responseId);
+  assert.equal(journal[0].data.type, "fetch");
+
+  storage.clearResults();
+  assert.equal(storage.getResult(fetched.details.responseId), null);
+  const restored = storage.loadSessionResults({ sessionManager: { getBranch: () => pi.entries } });
+  assert.equal(restored.some((data) => data.id === fetched.details.responseId), true);
+
+  const got = await withEnv(env, () => facadeTool(pi).execute(
+    "call-get",
+    { op: "get", input: JSON.stringify({ responseId: fetched.details.responseId, urlIndex: 0 }) },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+  const text = got.content.map((item) => item.text ?? "").join("\n");
+  assert.match(text, /Fake Page/);
+  assert.match(text, /Fetched body\./);
+});
+
+test("facade releases held lightpanda results on session shutdown", async () => {
+  const log = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const upstream = (pi) => {
+    pi.registerTool({
+      name: "fetch_content",
+      async execute() {
+        return { content: [{ type: "text", text: "upstream" }] };
+      },
+    });
+  };
+  const pi = createPi();
+  createWebAccessFacade(upstream)(pi);
+  const fetched = await withEnv({
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_BEHAVIOR: "success",
+  }, () => facadeTool(pi).execute("call-held", { op: "fetch", input: "https://93.184.216.34/article" }, undefined, undefined, { cwd: "C:/work" }));
+  const id = fetched.details.responseId;
+  assert.ok(storage.getResult(id));
+  assert.equal(pi.entries.filter((entry) => entry.customType === "web-search-results").length, 1);
+  const shutdownHandlers = pi.handlers.get("session_shutdown") ?? [];
+  assert.equal(shutdownHandlers.length, 1);
+  for (const handler of shutdownHandlers) await handler();
+  assert.equal(storage.getResult(id), null);
 });
 
 const { Value } = await jiti.import("typebox/value");

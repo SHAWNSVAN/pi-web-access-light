@@ -28,3 +28,5 @@ export function extractPDFToMarkdown(
 ): Promise<PDFExtractResult>;
 
 export function loadPDFConfig(): PDFConfig;
+
+export function isPDF(url: string, contentType?: string): boolean;
