@@ -37,7 +37,7 @@
     "check": "npm run typecheck && npm test"
   },
   "dependencies": {
-    "pi-web-access": "0.49.0"
+    "pi-web-access": "github:nicobailon/pi-web-access#85c6154009233a608aa50fd7e9e5b79dd388d48a"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.84.1",
