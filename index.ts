@@ -372,13 +372,15 @@ async function executeLocalPDF(
   }
 }
 
+const LIGHTPANDA_DUMP_MAX_BYTES = 3800;
+const LIGHTPANDA_TRUNCATED_MARKER = "[truncated]";
 const LIGHTPANDA_ARGS = [
   "fetch",
   "--dump", "markdown",
   "--strip-mode", "clutter",
   "--fail-on-http-error",
   "--json",
-  "--dump-max-bytes", "3800",
+  "--dump-max-bytes", String(LIGHTPANDA_DUMP_MAX_BYTES),
   "--wait-ms", "5000",
   "--terminate-ms", "15000",
 ] as const;
@@ -412,7 +414,7 @@ function lightpandaConfigAllows(): boolean {
     const mode = resolveFetchModeConfig(config);
     return mode.defaultMode === "readable"
       && mode.allowedModes.includes("readable")
-      && getMaxInlineContentChars(config) >= 3800;
+      && getMaxInlineContentChars(config) >= LIGHTPANDA_DUMP_MAX_BYTES;
   } catch {
     return false;
   }
@@ -510,11 +512,11 @@ function lightpandaContentType(headers: unknown): string {
   return "";
 }
 
-function acceptsLightpandaJson(url: string, json: LightpandaJson): { markdown: string; title: string } | undefined {
+function acceptsLightpandaJson(url: string, json: LightpandaJson): { markdown: string; title: string; truncated: boolean } | undefined {
   if (json.error) return undefined;
   if (typeof json.content !== "string") return undefined;
-  const markdown = json.content.trim();
-  if (!markdown) return undefined;
+  const rawMarkdown = json.content.trim();
+  if (!rawMarkdown) return undefined;
   if (typeof json.url !== "string" || !json.url) return undefined;
   let finalUrl: URL;
   try {
@@ -524,11 +526,15 @@ function acceptsLightpandaJson(url: string, json: LightpandaJson): { markdown: s
   }
   if (finalUrl.href !== new URL(url).href) return undefined;
   if (!HTML_CONTENT_TYPES.has(lightpandaContentType(json.headers))) return undefined;
+  const truncated = rawMarkdown.endsWith(LIGHTPANDA_TRUNCATED_MARKER);
+  const markdown = truncated
+    ? `${rawMarkdown}\nOnly the first ${LIGHTPANDA_DUMP_MAX_BYTES} bytes were saved; the remaining content was not saved.`
+    : rawMarkdown;
   const title = typeof json.title === "string" && json.title.trim() ? json.title.trim() : lightpandaTitle(markdown, url);
-  return { markdown, title };
+  return { markdown, title, truncated };
 }
 
-function buildLightpandaResult(url: string, markdown: string, title: string, publish: (data: StoredFetchResult) => void) {
+function buildLightpandaResult(url: string, markdown: string, title: string, truncated: boolean, publish: (data: StoredFetchResult) => void) {
   const responseId = generateId();
   const entry = { url, title, content: markdown, error: null };
   const stored = storeFetchedContentResult(responseId, {
@@ -538,7 +544,9 @@ function buildLightpandaResult(url: string, markdown: string, title: string, pub
     urls: [entry],
   });
   publish(stored);
-  const hint = `\n---\nFull content is stored as responseId "${responseId}". Use get_search_content({ responseId: "${responseId}", urlIndex: 0, offset: 0 }) to retrieve it.`;
+  const hint = truncated
+    ? `\n---\nOnly the first ${LIGHTPANDA_DUMP_MAX_BYTES} bytes were saved as responseId "${responseId}". Use get_search_content({ responseId: "${responseId}", urlIndex: 0, offset: 0 }) to read the saved portion.`
+    : `\n---\nFull content is stored as responseId "${responseId}". Use get_search_content({ responseId: "${responseId}", urlIndex: 0, offset: 0 }) to retrieve it.`;
   return {
     content: [
       { type: "text" as const, text: markdown },
@@ -555,7 +563,7 @@ function buildLightpandaResult(url: string, markdown: string, title: string, pub
       totalChars: markdown.length,
       title,
       responseId,
-      truncated: false,
+      truncated,
       hasImage: false,
       imageCount: 0,
       mode: "readable",
@@ -576,7 +584,7 @@ async function tryLightpandaFetch(
   if (!json || signal?.aborted) return undefined;
   const accepted = acceptsLightpandaJson(url, json);
   if (!accepted) return undefined;
-  return buildLightpandaResult(url, accepted.markdown, accepted.title, publish);
+  return buildLightpandaResult(url, accepted.markdown, accepted.title, accepted.truncated, publish);
 }
 
 export function createWebAccessFacade(

@@ -64,6 +64,14 @@ if (behavior === "hang") {
   process.stdout.write(JSON.stringify({ url, headers: [{ name: "Content-Type", value: "image/png" }], content: "# image" }));
 } else if (behavior === "redirect") {
   process.stdout.write(JSON.stringify({ url: "https://93.184.216.34/moved", headers: htmlHeaders, content: "# moved" }));
+} else if (behavior === "truncated") {
+  process.stdout.write(JSON.stringify({
+    url,
+    title: "Fake Long Page",
+    headers: htmlHeaders,
+    content: "\\n# Fake Long Page\\n\\n" + "Long body text. ".repeat(300) + "\\n\\n[truncated]\\n",
+    error: null,
+  }));
 } else {
   process.stdout.write(JSON.stringify({
     url,
@@ -572,6 +580,93 @@ test("plain single-URL fetch uses lightpanda and returns a stored result", async
   assert.equal(result.details.urlCount, 1);
   assert.equal(result.details.successful, 1);
   assert.equal(result.details.totalChars, result.content[0].text.length);
+});
+
+test("truncated lightpanda fetch marks partial content instead of claiming full content", async () => {
+  const log = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const calls = [];
+  const upstream = (pi) => {
+    pi.registerTool({
+      name: "fetch_content",
+      async execute(...args) {
+        calls.push(args);
+        return { content: [{ type: "text", text: "upstream result" }] };
+      },
+    });
+  };
+  const pi = createPi();
+  createWebAccessFacade(upstream)(pi);
+  const url = "https://93.184.216.34/long-article";
+
+  const result = await withEnv({
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_BEHAVIOR: "truncated",
+  }, () => facadeTool(pi).execute(
+    "call-lightpanda-truncated",
+    { op: "fetch", input: url },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+
+  assert.equal(calls.length, 0);
+  assert.deepEqual(readSpawnLog(log), [
+    "fetch",
+    "--dump", "markdown",
+    "--strip-mode", "clutter",
+    "--fail-on-http-error",
+    "--json",
+    "--dump-max-bytes", "3800",
+    "--wait-ms", "5000",
+    "--terminate-ms", "15000",
+    url,
+  ]);
+  assert.equal(result.details.truncated, true);
+  assert.match(result.content[0].text, /Fake Long Page/);
+  assert.match(result.content[0].text, /\[truncated\]\nOnly the first 3800 bytes were saved; the remaining content was not saved\.$/);
+  const responseId = result.details.responseId;
+  assert.match(responseId, /^[a-z0-9]+$/);
+  assert.equal(result.content[1].text,
+    `\n---\nOnly the first 3800 bytes were saved as responseId "${responseId}". Use web_access({ op: "get", input: '{"responseId":"${responseId}","urlIndex":0,"offset":0}' }) to read the saved portion.`);
+  assert.equal(result.details.totalChars, result.content[0].text.length);
+});
+
+test("truncated lightpanda content is retrievable through get with a partial-content notice", async () => {
+  const log = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const pi = createPi();
+  extension(pi);
+  const url = "https://93.184.216.34/long-article";
+  const env = {
+    PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+    PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+    FAKE_LIGHTPANDA_LOG: log,
+    FAKE_LIGHTPANDA_BEHAVIOR: "truncated",
+  };
+
+  const fetched = await withEnv(env, () => facadeTool(pi).execute(
+    "call-long-fetch",
+    { op: "fetch", input: url },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+  assert.equal(fetched.details.truncated, true);
+
+  const got = await withEnv(env, () => facadeTool(pi).execute(
+    "call-long-get",
+    { op: "get", input: JSON.stringify({ responseId: fetched.details.responseId, urlIndex: 0 }) },
+    undefined,
+    undefined,
+    { cwd: "C:/work" },
+  ));
+  const text = got.content.map((item) => item.text ?? "").join("\n");
+  assert.match(text, /Fake Long Page/);
+  assert.match(text, /\[truncated\]/);
+  assert.match(text, /Only the first 3800 bytes were saved; the remaining content was not saved\./);
 });
 
 test("lightpanda failures fall back to upstream fetch_content with original arguments", async () => {
