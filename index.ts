@@ -264,6 +264,7 @@ interface LocalPDFInfo {
 }
 
 function isLocalPath(trimmed: string): boolean {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^file:/i.test(trimmed)) return false;
   return trimmed.startsWith("/") ||
     trimmed.startsWith("./") ||
     trimmed.startsWith("../") ||
@@ -272,10 +273,11 @@ function isLocalPath(trimmed: string): boolean {
     trimmed.startsWith("file://") ||
     trimmed.startsWith("file:") ||
     trimmed.startsWith("\\\\") ||
-    /^[a-zA-Z]:[\\/]/.test(trimmed);
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    (extname(trimmed).toLowerCase() === ".pdf" && !/\s/.test(trimmed));
 }
 
-function resolveLocalPDF(input: string): LocalPDFInfo | null {
+function resolveLocalPDF(input: string, cwd?: string): LocalPDFInfo | null {
   const trimmed = input.trim();
   if (!isLocalPath(trimmed)) return null;
 
@@ -290,7 +292,7 @@ function resolveLocalPDF(input: string): LocalPDFInfo | null {
 
   if (extname(filePath).toLowerCase() !== ".pdf") return null;
 
-  const absolutePath = resolve(filePath);
+  const absolutePath = resolve(cwd ?? process.cwd(), filePath);
   if (!existsSync(absolutePath)) {
     throw new Error(`File not found: ${absolutePath}`);
   }
@@ -301,34 +303,78 @@ function resolveLocalPDF(input: string): LocalPDFInfo | null {
   return { absolutePath, sizeBytes: stat.size };
 }
 
+function localPDFError(error: string) {
+  return {
+    content: [{ type: "text" as const, text: `Error: ${error}` }],
+    details: { error },
+  };
+}
+
+function localPDFMode(parsed: Record<string, unknown>):
+  | { mode: "readable" | "raw" | "answer" | "extract" }
+  | { error: ReturnType<typeof localPDFError> } {
+  const fetchModes = resolveFetchModeConfig(loadConfig());
+  const requested = parsed.mode;
+  if (requested !== undefined &&
+    requested !== "readable" && requested !== "raw" && requested !== "answer" && requested !== "extract") {
+    return { error: localPDFError('mode must be "readable", "raw", "answer", or "extract"') };
+  }
+  const mode = requested === undefined ? fetchModes.defaultMode : requested;
+  if (!fetchModes.allowedModes.includes(mode)) {
+    return { error: localPDFError(`Fetch mode "${mode}" is disabled by fetch.allowedModes.`) };
+  }
+  if (mode === "raw") {
+    return { error: localPDFError("Unsupported content type in raw mode: application/pdf") };
+  }
+  if (mode === "extract" && parsed.fields === undefined) {
+    return { error: localPDFError("mode extract requires fields") };
+  }
+  if (mode !== "extract" && parsed.fields !== undefined) {
+    return { error: localPDFError("fields requires mode extract") };
+  }
+  if (mode === "answer" && !(typeof parsed.prompt === "string" && parsed.prompt.trim())) {
+    return { error: localPDFError("mode answer requires prompt") };
+  }
+  return { mode };
+}
+
+function localPDFGetCall(responseId: string, offset = 0): string {
+  return `web_access({ op: "get", input: '${JSON.stringify({ responseId, urlIndex: 0, offset })}' })`;
+}
+
+function localPDFPreview(content: string, maxChars: number, responseId: string): { text: string; endOffset: number } {
+  const hintFor = (end: number) =>
+    `\n\n---\nShowing chars 0-${end} of ${content.length}. Use ${localPDFGetCall(responseId, end)} for the next slice.`;
+  let endOffset = Math.min(content.length, maxChars);
+  let hint = hintFor(endOffset);
+  while (endOffset > 0 && endOffset + hint.length > maxChars) {
+    endOffset -= endOffset + hint.length - maxChars;
+    hint = hintFor(endOffset);
+  }
+  return { text: content.slice(0, endOffset) + hint, endOffset };
+}
+
+function withLocalPDFMimeType<T>(result: T, local: boolean): T {
+  if (!local) return result;
+  const details = (result as { details?: unknown })?.details;
+  if (!isRecord(details) || details.error) return result;
+  return { ...result, details: { ...details, mimeType: "application/pdf" } };
+}
+
 async function executeLocalPDF(
   url: string,
   localPdf: LocalPDFInfo,
-  parsed: Record<string, unknown>,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  publish: (data: StoredFetchResult) => void,
 ) {
-  if (parsed.mode === "raw") {
-    return {
-      content: [{ type: "text" as const, text: "Error: Unsupported content type in raw mode: application/pdf" }],
-      details: { error: "Unsupported content type in raw mode: application/pdf" },
-    };
-  }
-
   const pdfConfig = loadPDFConfig();
   if (!pdfConfig.enabled) {
-    return {
-      content: [{ type: "text" as const, text: "Error: PDF extraction is disabled by pdf.enabled" }],
-      details: { error: "PDF extraction is disabled by pdf.enabled" },
-    };
+    return localPDFError("PDF extraction is disabled by pdf.enabled");
   }
 
   const maxBytes = pdfConfig.maxSizeMB * 1024 * 1024;
   if (localPdf.sizeBytes > maxBytes) {
-    const errorMsg = `PDF exceeds configured pdf.maxSizeMB limit (${pdfConfig.maxSizeMB} MB)`;
-    return {
-      content: [{ type: "text" as const, text: `Error: ${errorMsg}` }],
-      details: { error: errorMsg },
-    };
+    return localPDFError(`PDF exceeds configured pdf.maxSizeMB limit (${pdfConfig.maxSizeMB} MB)`);
   }
 
   if (signal?.aborted) {
@@ -344,25 +390,9 @@ async function executeLocalPDF(
     fileBuffer.byteOffset + fileBuffer.byteLength,
   );
 
+  let result: Awaited<ReturnType<typeof extractPDFToMarkdown>>;
   try {
-    const result = await extractPDFToMarkdown(buffer, localPdf.absolutePath, { signal });
-    // Same text upstream fetch_content returns for a remote PDF since 0.46.0.
-    return {
-      content: [{
-        type: "text" as const,
-        text: `PDF extracted and saved to: ${result.outputPath}\n\n${result.content}`,
-      }],
-      details: {
-        urls: [url],
-        urlCount: 1,
-        successful: 1,
-        totalChars: result.content.length,
-        title: result.title,
-        outputPath: result.outputPath,
-        mode: (parsed.mode as string) ?? "readable",
-        mimeType: "application/pdf",
-      },
-    };
+    result = await extractPDFToMarkdown(buffer, localPdf.absolutePath, { signal });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
@@ -370,6 +400,52 @@ async function executeLocalPDF(
       details: { error: `PDF extraction failed: ${message}` },
     };
   }
+
+  const fullContent = `PDF extracted and saved to: ${result.outputPath}\n\n${result.content}`;
+  const responseId = generateId();
+  const stored = storeFetchedContentResult(responseId, {
+    id: responseId,
+    type: "fetch",
+    timestamp: Date.now(),
+    urls: [{ url, title: result.title, content: fullContent, error: null }],
+  });
+  publish(stored);
+
+  const maxInline = getMaxInlineContentChars(loadConfig());
+  const truncated = fullContent.length > maxInline;
+  const preview = truncated ? localPDFPreview(fullContent, maxInline, responseId) : undefined;
+  const content = truncated
+    ? [{ type: "text" as const, text: preview!.text }]
+    : [
+      { type: "text" as const, text: fullContent },
+      {
+        type: "text" as const,
+        text: `\n---\nFull content is stored as responseId "${responseId}". Use ${localPDFGetCall(responseId)} to retrieve it.`,
+      },
+    ];
+
+  return {
+    content,
+    structuredContent: {
+      responseId,
+      urls: [{ url, title: result.title, content: fullContent, error: null, mimeType: "application/pdf" }],
+    },
+    details: {
+      urls: [url],
+      urlCount: 1,
+      successful: 1,
+      totalChars: fullContent.length,
+      title: result.title,
+      outputPath: result.outputPath,
+      responseId,
+      truncated,
+      hasImage: false,
+      imageCount: 0,
+      mode: "readable",
+      mimeType: "application/pdf",
+      ...(preview ? { shownChars: preview.endOffset } : {}),
+    },
+  };
 }
 
 const LIGHTPANDA_DUMP_MAX_BYTES = 3800;
@@ -630,11 +706,33 @@ export function createWebAccessFacade(
           throw new Error(`web_access operation is not implemented: ${params.op}`);
         }
         const parsed = parseInput(params.input ?? "", route.inputName);
+        let localPdfForUpstream = false;
         if (params.op === "fetch") {
-          if (typeof parsed.url === "string") {
-            const localPdf = resolveLocalPDF(parsed.url);
+          const batchUrls = Array.isArray(parsed.urls) && parsed.urls.length > 0;
+          if (!batchUrls && typeof parsed.url === "string") {
+            const localPdf = resolveLocalPDF(parsed.url, ctx?.cwd);
             if (localPdf) {
-              return executeLocalPDF(parsed.url, localPdf, parsed, signal);
+              const modeResult = localPDFMode(parsed);
+              if ("error" in modeResult) return modeResult.error;
+              if (modeResult.mode === "readable") {
+                return executeLocalPDF(parsed.url, localPdf, signal, publishResult);
+              }
+              parsed.url = localPdf.absolutePath;
+              localPdfForUpstream = true;
+            }
+          } else if (batchUrls) {
+            let foundLocal = false;
+            parsed.urls = (parsed.urls as unknown[]).map((entry) => {
+              if (typeof entry !== "string") return entry;
+              const localPdf = resolveLocalPDF(entry, ctx?.cwd);
+              if (!localPdf) return entry;
+              foundLocal = true;
+              return localPdf.absolutePath;
+            });
+            if (foundLocal) {
+              const modeResult = localPDFMode(parsed);
+              if ("error" in modeResult) return modeResult.error;
+              localPdfForUpstream = true;
             }
           }
           if (isLightpandaEligible(parsed)) {
@@ -647,13 +745,13 @@ export function createWebAccessFacade(
           throw new Error(`web_access could not find upstream tool: ${route.toolName}`);
         }
         const args = tool.prepareArguments ? tool.prepareArguments(parsed) : parsed;
-        return withFacadeHints(await tool.execute(
+        return withFacadeHints(withLocalPDFMimeType(await tool.execute(
           callId,
           args,
           signal,
           onUpdate,
           ctx,
-        ));
+        ), localPdfForUpstream));
       },
     };
     pi.registerTool(decorateWithCollapsedDisplay(facadeTool));

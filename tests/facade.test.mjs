@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-function makePdf(pageCount = 5) {
+import { fileURLToPath, pathToFileURL } from "node:url";
+function makePdf(pageCount = 5, pageText = (index) => `Page ${index + 1}`) {
   const pageObjectStart = 3;
   const contentObjectStart = pageObjectStart + pageCount;
   const fontObject = contentObjectStart + pageCount;
@@ -14,11 +14,11 @@ function makePdf(pageCount = 5) {
     "<< /Type /Catalog /Pages 2 0 R >>",
     `<< /Type /Pages /Kids [${pageRefs}] /Count ${pageCount} >>`,
     ...Array.from({ length: pageCount }, (_, index) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontObject} 0 R >> >> /Contents ${contentObjectStart + index} 0 R >>`),
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ...Array.from({ length: pageCount }, (_, index) => {
-      const stream = `BT /F1 24 Tf 72 720 Td (Page ${index + 1}) Tj ET`;
+      const stream = `BT /F1 24 Tf 72 720 Td (${pageText(index)}) Tj ET`;
       return `<< /Length ${Buffer.byteLength(stream, "ascii")} >>\nstream\n${stream}\nendstream`;
     }),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
   ];
   const chunks = [Buffer.from("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n", "binary")];
   const offsets = [0];
@@ -403,6 +403,120 @@ test("fetch on valid local PDF extracts markdown directly", async () => {
   assert.match(result.content[0].text, /PDF extracted and saved to:/);
   for (let page = 1; page <= 5; page++) assert.match(result.content[0].text, new RegExp(`Page ${page}\\b`));
   assert.equal(result.details.totalChars > 0, true);
+  assert.equal(result.details.truncated, false);
+  assert.equal(typeof result.details.responseId, "string");
+  assert.match(result.content[1].text, /responseId/);
+});
+
+test("local PDF paths resolve against session cwd for relative, bare, absolute, and file URLs", async () => {
+  const sessionDir = mkdtempSync(join(tmpdir(), "pi-web-access-session-"));
+  const nestedDir = join(sessionDir, "nested");
+  mkdirSync(nestedDir);
+  const relativePdf = join(sessionDir, "relative.pdf");
+  const barePdf = join(sessionDir, "bare.pdf");
+  const nestedPdf = join(nestedDir, "paper.pdf");
+  const pdf = makePdf(2);
+  writeFileSync(relativePdf, pdf);
+  writeFileSync(barePdf, pdf);
+  writeFileSync(nestedPdf, pdf);
+  const otherCwd = mkdtempSync(join(tmpdir(), "pi-web-access-other-"));
+  const cases = [
+    ["./relative.pdf", sessionDir],
+    ["bare.pdf", sessionDir],
+    ["nested/paper.pdf", sessionDir],
+    [relativePdf, otherCwd],
+    [pathToFileURL(relativePdf).href, otherCwd],
+  ];
+
+  for (const [input, cwd] of cases) {
+    const pi = createPi();
+    createWebAccessFacade(() => {})(pi);
+    const result = await facadeTool(pi).execute(
+      "call-local-path",
+      { op: "fetch", input },
+      undefined, undefined,
+      { cwd },
+    );
+    assert.match(result.content[0].text, /Page 1\b/, input);
+    assert.match(result.content[0].text, /Page 2\b/, input);
+  }
+});
+
+test("local PDF rejects invalid or unsupported fetch modes instead of echoing them", async () => {
+  const pi = createPi();
+  createWebAccessFacade(() => {})(pi);
+
+  const result = await facadeTool(pi).execute(
+    "call-local-invalid-mode",
+    { op: "fetch", input: JSON.stringify({ url: fixturePath, mode: "bogus" }) },
+    undefined, undefined,
+    { cwd: "C:/work" },
+  );
+  assert.match(result.content[0].text, /mode must be/);
+  assert.doesNotMatch(result.content[0].text, /Page 1\b/);
+  assert.equal(result.details.mode, undefined);
+});
+
+test("long local PDF bounds inline content and keeps full text retrievable through get", () => {
+  const longPdf = join(mkdtempSync(join(tmpdir(), "pi-web-access-long-")), "long.pdf");
+  writeFileSync(longPdf, makePdf(12, (index) => `Page ${index + 1} ` + "Long PDF body text. ".repeat(12)));
+  const configDir = mkdtempSync(join(tmpdir(), "web-access-pdf-config-"));
+  writeFileSync(join(configDir, "web-search.json"), JSON.stringify({
+    maxInlineContentChars: 1000,
+    fetch: { defaultMode: "readable", allowedModes: ["readable", "raw"] },
+  }));
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-pdf-cache-"));
+  const script = `
+import { createJiti } from "jiti";
+const jiti = createJiti(process.cwd() + "/pdf-config-test.mjs", { moduleCache: false });
+const mod = await jiti.import("./index.ts");
+const tools = [];
+const entries = [];
+const noop = () => undefined;
+const pi = new Proxy({ tools, entries, registerTool(t) { tools.push(t); }, on: noop, appendEntry(customType, data) { entries.push({ customType, data }); }, registerCommand: noop, registerShortcut: noop, registerMessageRenderer: noop, registerProvider: noop, registerFlag: noop, getFlag: () => undefined, getActiveTools: () => [], getAllTools: () => [], setActiveTools: noop, sendMessage: noop, events: { on: noop, emit: noop } }, { get(t, p) { return p in t ? t[p] : noop; } });
+mod.createWebAccessFacade()(pi);
+const tool = tools.find((t) => t.name === "web_access");
+const ctx = { cwd: process.env.PDF_SESSION_CWD };
+const fetched = await tool.execute("pdf-fetch", { op: "fetch", input: process.env.PDF_PATH }, undefined, undefined, ctx);
+const chunks = [];
+let offset = 0;
+let got;
+for (;;) {
+  got = await tool.execute("pdf-get", { op: "get", input: JSON.stringify({ responseId: fetched.details.responseId, urlIndex: 0, offset }) }, undefined, undefined, ctx);
+  chunks.push(got.content.map((item) => item.text ?? "").join("\\n"));
+  if (got.details.nextOffset === null || got.details.nextOffset === undefined) break;
+  offset = got.details.nextOffset;
+}
+process.stdout.write(JSON.stringify({
+  inlineText: fetched.content.map((item) => item.text ?? "").join("\\n"),
+  fetchedDetails: fetched.details,
+  fetchedContentCount: fetched.content.length,
+  getText: chunks.join("\\n"),
+  journalId: entries.find((entry) => entry.customType === "web-search-results")?.data.id,
+}));
+`;
+  const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      PI_CODING_AGENT_DIR: configDir,
+      PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+      PDF_PATH: "long.pdf",
+      PDF_SESSION_CWD: fileURLToPath(new URL(".", pathToFileURL(longPdf))),
+    },
+    encoding: "utf8",
+    timeout: 20000,
+  });
+  const result = JSON.parse(stdout);
+  assert.equal(result.fetchedDetails.truncated, true);
+  assert.equal(result.fetchedDetails.mode, "readable");
+  assert.equal(result.fetchedContentCount, 1);
+  assert.ok(result.inlineText.length <= 1000, `inline text length ${result.inlineText.length}`);
+  assert.doesNotMatch(result.inlineText, /Page 12\b/);
+  assert.match(result.inlineText, /responseId/);
+  assert.equal(result.fetchedDetails.responseId, result.journalId);
+  assert.match(result.getText, /Page 1\b/);
+  assert.match(result.getText, /Page 12\b/);
 });
 
 test("provider-facing facade metadata stays within the context budget", () => {
@@ -1059,6 +1173,8 @@ test("prepareArguments infers an omitted op only from unambiguous fields", () =>
     [{ input: "https://a.test/page" }, "fetch"],
     [{ input: String.raw`C:\docs\paper.PDF` }, "fetch"],
     [{ input: "./paper.pdf" }, "fetch"],
+    [{ input: "paper.pdf" }, "fetch"],
+    [{ input: "docs/paper.pdf" }, "fetch"],
     [{ input: "latest Pi release notes" }, "search"],
     [{ input: "see paper.pdf" }, "search"],
     [{ input: { claim: "x" } }, "check"],
