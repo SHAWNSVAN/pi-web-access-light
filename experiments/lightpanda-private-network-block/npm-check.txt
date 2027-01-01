@@ -1,0 +1,64 @@
+
+> @shawn-svan/pi-web-access-light@0.1.1 check
+> npm run typecheck && npm test
+
+
+> @shawn-svan/pi-web-access-light@0.1.1 typecheck
+> tsc -p tsconfig.json
+
+
+> @shawn-svan/pi-web-access-light@0.1.1 test
+> node --test tests/*.test.mjs
+
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+✔ registers one web_access facade instead of four provider tools (2.195834ms)
+✔ real upstream help exposes the 0.46 search parameter surface (0.587542ms)
+✔ search shorthand forwards the original execution context (0.304333ms)
+✔ routes check, fetch, and get shorthands to their upstream tools (0.393333ms)
+✔ advanced JSON input is forwarded as the original parameter object (0.109792ms)
+✔ help returns an upstream operation schema without executing it (0.06825ms)
+✔ invalid advanced JSON fails clearly before upstream execution (0.201375ms)
+✔ fetch on nonexistent local PDF fails with clear error (0.095583ms)
+✔ fetch on local PDF with raw mode returns unsupported content type (0.136791ms)
+✔ fetch on valid local PDF extracts markdown directly (47.996667ms)
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+✔ local PDF paths resolve against session cwd for relative, bare, absolute, and file URLs (25.266208ms)
+✔ local PDF rejects invalid or unsupported fetch modes instead of echoing them (0.143083ms)
+✔ long local PDF bounds inline content and keeps full text retrievable through get (563.929166ms)
+✔ provider-facing facade metadata stays within the context budget (0.588ms)
+✔ drops upstream web_enable and never lets upstream change active tools (0.108625ms)
+✔ applies upstream prepareArguments before execution (0.58525ms)
+✔ rewrites upstream retrieval hints to the facade call (0.219834ms)
+✔ rewrites upstream 404 guidance to facade operations (0.048083ms)
+✔ leaves fetched page text that mentions the upstream tool unchanged (0.053167ms)
+✔ plain single-URL fetch uses lightpanda and returns a stored result (805.915583ms)
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+✔ truncated lightpanda fetch marks partial content instead of claiming full content (63.257166ms)
+✔ lightpanda argv maps ssrf allowRanges to block-cidrs exemptions (504.36675ms)
+✔ truncated lightpanda content is retrievable through get with a partial-content notice (60.715625ms)
+✔ lightpanda failures fall back to upstream fetch_content with original arguments (213.0185ms)
+✔ lightpanda JSON media content, redirects, and errors fall back to upstream (166.844375ms)
+✔ lightpanda is gated by upstream readable fetch mode and inline content cap (2230.343292ms)
+✔ aborted signal falls back to upstream without spawning lightpanda (0.404959ms)
+[pi-web-access] Dynamic tool activation requires Pi 0.86.0 or newer; web tools remain eagerly available.
+✔ aborting a running lightpanda fetch falls back to upstream (75.4655ms)
+✔ special URLs and extra fetch options stay on upstream without spawning lightpanda (1.593125ms)
+✔ SSRF validation failures stay on upstream without spawning lightpanda (0.333625ms)
+✔ lightpanda results are retrievable through the real facade get operation (70.616209ms)
+✔ facade releases held lightpanda results on session shutdown (64.78925ms)
+✔ prepareArguments infers an omitted op only from unambiguous fields (1.59725ms)
+✔ prepareArguments stringifies an object input and keeps explicit values (0.096458ms)
+✔ prepareArguments moves top-level upstream fields into input (0.269417ms)
+✔ prepared top-level fields reach the upstream tool and local PDFs (7.038708ms)
+✔ lightpanda honors allowRanges exemptions and blocks redirects to loopback (52.343375ms)
+ℹ tests 37
+ℹ suites 0
+ℹ pass 37
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5430.675083

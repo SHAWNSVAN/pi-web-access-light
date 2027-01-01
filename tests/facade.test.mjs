@@ -84,6 +84,8 @@ if (behavior === "hang") {
 `);
 chmodSync(fakeLightpandaPath, 0o755);
 
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-web-access-test-config-"));
+
 function freshLightpandaLog() {
   return join(mkdtempSync(join(tmpdir(), "fake-lightpanda-log-")), "argv.json");
 }
@@ -683,6 +685,7 @@ test("plain single-URL fetch uses lightpanda and returns a stored result", async
     "--dump-max-bytes", "3800",
     "--wait-ms", "5000",
     "--terminate-ms", "15000",
+    "--block-private-networks",
     url,
   ]);
   assert.equal(result.content[0].text, "# Fake Page\n\nFetched body.");
@@ -736,6 +739,7 @@ test("truncated lightpanda fetch marks partial content instead of claiming full 
     "--dump-max-bytes", "3800",
     "--wait-ms", "5000",
     "--terminate-ms", "15000",
+    "--block-private-networks",
     url,
   ]);
   assert.equal(result.details.truncated, true);
@@ -746,6 +750,56 @@ test("truncated lightpanda fetch marks partial content instead of claiming full 
   assert.equal(result.content[1].text,
     `\n---\nOnly the first 3800 bytes were saved as responseId "${responseId}". Use web_access({ op: "get", input: '{"responseId":"${responseId}","urlIndex":0,"offset":0}' }) to read the saved portion.`);
   assert.equal(result.details.totalChars, result.content[0].text.length);
+});
+
+test("lightpanda argv maps ssrf allowRanges to block-cidrs exemptions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "web-access-allow-ranges-"));
+  writeFileSync(join(dir, "web-search.json"), JSON.stringify({
+    ssrf: { allowRanges: ["198.18.0.0/15", "10.0.0.7", "fd00::1"] },
+  }));
+  const log = freshLightpandaLog();
+  const cacheRoot = mkdtempSync(join(tmpdir(), "web-access-cache-"));
+  const script = `
+import { createJiti } from "jiti";
+const jiti = createJiti(process.cwd() + "/argv-test.mjs", { moduleCache: false });
+const mod = await jiti.import("./index.ts");
+const tools = [];
+const noop = () => undefined;
+const pi = new Proxy({ tools, registerTool(t) { tools.push(t); }, on: noop, appendEntry: noop, registerCommand: noop, registerShortcut: noop, registerMessageRenderer: noop, registerProvider: noop, registerFlag: noop, getFlag: () => undefined, getActiveTools: () => [], getAllTools: () => [], setActiveTools: noop, sendMessage: noop, events: { on: noop, emit: noop } }, { get(t, p) { return p in t ? t[p] : noop; } });
+mod.createWebAccessFacade((p) => p.registerTool({ name: "fetch_content", async execute() { return { content: [{ type: "text", text: "upstream" }] }; } }))(pi);
+const tool = tools.find((t) => t.name === "web_access");
+const result = await tool.execute("call", { op: "fetch", input: "https://93.184.216.34/article" }, undefined, undefined, { cwd: process.cwd() });
+process.stdout.write(result.content[0].text);
+`;
+  const text = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      PI_CODING_AGENT_DIR: dir,
+      PI_WEB_ACCESS_LIGHTPANDA_BIN: fakeLightpandaPath,
+      PI_WEB_ACCESS_CACHE_ROOT: cacheRoot,
+      FAKE_LIGHTPANDA_LOG: log,
+      FAKE_LIGHTPANDA_BEHAVIOR: "success",
+    },
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  assert.equal(text, "# Fake Page\n\nFetched body.");
+  assert.deepEqual(readSpawnLog(log), [
+    "fetch",
+    "--dump", "markdown",
+    "--strip-mode", "clutter",
+    "--fail-on-http-error",
+    "--json",
+    "--dump-max-bytes", "3800",
+    "--wait-ms", "5000",
+    "--terminate-ms", "15000",
+    "--block-private-networks",
+    "--block-cidrs", "-198.18.0.0/15",
+    "--block-cidrs", "-10.0.0.7/32",
+    "--block-cidrs", "-fd00::1/128",
+    "https://93.184.216.34/article",
+  ]);
 });
 
 test("truncated lightpanda content is retrievable through get with a partial-content notice", async () => {
@@ -1098,6 +1152,7 @@ test("lightpanda results are retrievable through the real facade get operation",
     "--dump-max-bytes", "3800",
     "--wait-ms", "5000",
     "--terminate-ms", "15000",
+    "--block-private-networks",
     url,
   ]);
   const journal = pi.entries.filter((entry) => entry.type === "custom" && entry.customType === "web-search-results");

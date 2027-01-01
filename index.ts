@@ -2,6 +2,7 @@
 // Detailed operation schemas stay local and are disclosed only through `help`.
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,7 @@ import { parseGitHubUrl } from "pi-web-access/github-extract.ts";
 import { parseGitHubIssuePrUrl } from "pi-web-access/github-issue-pr.ts";
 import webAccess from "pi-web-access/index.ts";
 import { extractPDFToMarkdown, isPDF, loadPDFConfig } from "pi-web-access/pdf-extract.ts";
-import { loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl } from "pi-web-access/ssrf-protection.ts";
+import { loadFetchContentDomainPolicy, loadSsrfConfig, type SsrfConfig, validateRemoteUrl } from "pi-web-access/ssrf-protection.ts";
 import { generateId, holdResults, releaseResults, storeFetchedContentResult } from "pi-web-access/storage.ts";
 import { getMaxInlineContentChars, loadConfig, resolveFetchModeConfig } from "pi-web-access/web-tool-core.ts";
 import { isYouTubeURL } from "pi-web-access/youtube-extract.ts";
@@ -460,6 +461,16 @@ const LIGHTPANDA_ARGS = [
   "--wait-ms", "5000",
   "--terminate-ms", "15000",
 ] as const;
+
+function lightpandaArgs(allowRanges: readonly string[]): string[] {
+  const exemptions = allowRanges.flatMap((range) => {
+    const version = isIP(range);
+    const suffix = version === 4 ? "/32" : version === 6 ? "/128" : "";
+    return ["--block-cidrs", `-${range}${suffix}`];
+  });
+  return [...LIGHTPANDA_ARGS, "--block-private-networks", ...exemptions];
+}
+
 const LIGHTPANDA_TIMEOUT_MS = 25_000;
 const LIGHTPANDA_MAX_BUFFER = 1024 * 1024;
 const HTML_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
@@ -520,7 +531,7 @@ function isLightpandaEligible(parsed: Record<string, unknown>): boolean {
   return !DIRECT_MEDIA_EXTENSIONS.has(extname(url.pathname).toLowerCase());
 }
 
-async function passesLightpandaValidation(url: string): Promise<boolean> {
+async function resolveLightpandaSsrf(url: string): Promise<SsrfConfig | undefined> {
   try {
     const ssrf = loadSsrfConfig();
     const domainPolicy = loadFetchContentDomainPolicy();
@@ -529,18 +540,18 @@ async function passesLightpandaValidation(url: string): Promise<boolean> {
       trustEnvProxy: ssrf.trustEnvProxy,
       domainPolicy,
     });
-    return true;
+    return ssrf;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function runLightpanda(bin: string, url: string, signal?: AbortSignal): Promise<LightpandaJson | null> {
+function runLightpanda(bin: string, url: string, allowRanges: readonly string[], signal?: AbortSignal): Promise<LightpandaJson | null> {
   return new Promise((resolveRun) => {
     try {
       execFile(
         bin,
-        [...LIGHTPANDA_ARGS, url],
+        [...lightpandaArgs(allowRanges), url],
         {
           encoding: "utf8",
           timeout: resolveLightpandaTimeout(),
@@ -654,9 +665,10 @@ async function tryLightpandaFetch(
 ) {
   if (signal?.aborted) return undefined;
   if (!lightpandaConfigAllows()) return undefined;
-  if (!(await passesLightpandaValidation(url))) return undefined;
+  const ssrf = await resolveLightpandaSsrf(url);
+  if (!ssrf) return undefined;
   if (signal?.aborted) return undefined;
-  const json = await runLightpanda(resolveLightpandaBin(), url, signal);
+  const json = await runLightpanda(resolveLightpandaBin(), url, ssrf.allowRanges, signal);
   if (!json || signal?.aborted) return undefined;
   const accepted = acceptsLightpandaJson(url, json);
   if (!accepted) return undefined;

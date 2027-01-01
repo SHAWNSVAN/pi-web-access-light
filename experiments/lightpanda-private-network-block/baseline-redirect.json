@@ -1,0 +1,23 @@
+{
+  "url": "http://public.example/start",
+  "dnsTargetHost": [
+    {
+      "address": "198.18.1.58",
+      "family": 4
+    }
+  ],
+  "upstreamCalls": 1,
+  "text": "upstream-fallback",
+  "targetHits": [
+    {
+      "url": "/secret",
+      "host": "127.0.0.1:53432"
+    }
+  ],
+  "proxyHits": [
+    {
+      "url": "http://public.example/start",
+      "host": "public.example"
+    }
+  ]
+}
