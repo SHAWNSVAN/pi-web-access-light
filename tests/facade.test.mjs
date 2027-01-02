@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -412,10 +412,10 @@ test("fetch on valid local PDF extracts markdown directly", async () => {
 
 test("local PDF paths resolve against session cwd for relative, bare, absolute, and file URLs", async () => {
   const sessionDir = mkdtempSync(join(tmpdir(), "pi-web-access-session-"));
-  const nestedDir = join(sessionDir, "nested");
+  const nestedDir = join(sessionDir, "nested dir");
   mkdirSync(nestedDir);
   const relativePdf = join(sessionDir, "relative.pdf");
-  const barePdf = join(sessionDir, "bare.pdf");
+  const barePdf = join(sessionDir, "bare paper.pdf");
   const nestedPdf = join(nestedDir, "paper.pdf");
   const pdf = makePdf(2);
   writeFileSync(relativePdf, pdf);
@@ -424,10 +424,11 @@ test("local PDF paths resolve against session cwd for relative, bare, absolute, 
   const otherCwd = mkdtempSync(join(tmpdir(), "pi-web-access-other-"));
   const cases = [
     ["./relative.pdf", sessionDir],
-    ["bare.pdf", sessionDir],
-    ["nested/paper.pdf", sessionDir],
+    ["bare paper.pdf", sessionDir],
+    ["nested dir/paper.pdf", sessionDir],
     [relativePdf, otherCwd],
     [pathToFileURL(relativePdf).href, otherCwd],
+    [pathToFileURL(relativePdf).href.replace(/^file:/, "FILE:"), otherCwd],
   ];
 
   for (const [input, cwd] of cases) {
@@ -442,6 +443,41 @@ test("local PDF paths resolve against session cwd for relative, bare, absolute, 
     assert.match(result.content[0].text, /Page 1\b/, input);
     assert.match(result.content[0].text, /Page 2\b/, input);
   }
+});
+
+test("batch keeps a missing local PDF and a successful remote fetch in separate results", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-web-access-batch-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const missing = join(cwd, "example.com", "paper.pdf");
+  const remote = "https://93.184.216.34/page";
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(String(url), remote);
+    return new Response("Remote page", { headers: { "Content-Type": "text/plain" } });
+  });
+  const { createStandaloneWebToolCore } = await jiti.import("pi-web-access/web-tool-core.ts");
+  const upstream = createStandaloneWebToolCore();
+  const pi = createPi();
+  createWebAccessFacade((host) => {
+    host.registerTool({
+      name: "fetch_content",
+      execute(_id, params) {
+        assert.deepEqual(params.urls, [missing, remote]);
+        return upstream.fetchContent(params);
+      },
+    });
+  })(pi);
+  const result = await facadeTool(pi).execute(
+    "call-mixed-pdf-batch",
+    { op: "fetch", input: JSON.stringify({ urls: ["example.com/paper.pdf", remote] }) },
+    undefined, undefined,
+    { cwd },
+  );
+  assert.match(result.content[0].text, /Local file not found/);
+  assert.ok(result.content[0].text.includes(missing));
+  assert.equal(storage.getResult(result.details.responseId).urls[1].content, "Remote page");
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(result.details.successful, 1);
+  assert.equal(result.details.mimeType, undefined);
 });
 
 test("local PDF rejects invalid or unsupported fetch modes instead of echoing them", async () => {

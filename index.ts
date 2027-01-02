@@ -139,7 +139,9 @@ function inferOpFromFields(fields: Record<string, unknown>): Operation | undefin
 // Pure string check, no filesystem access: execute still validates that a PDF exists.
 function inferOpFromText(text: string): Operation {
   const isUrl = /^https?:\/\/\S+$/i.test(text);
-  return isUrl || (isLocalPath(text) && extname(text).toLowerCase() === ".pdf") ? "fetch" : "search";
+  const explicitPath = /^(?:file:|\.{1,2}[\\/]|[\\/]|[a-z]:[\\/])/i.test(text);
+  const pdfPath = (explicitPath || !/\s/.test(text)) && localPDFPath(text) !== null;
+  return isUrl || pdfPath ? "fetch" : "search";
 }
 
 // Runs before schema validation. Models often omit `op`, pass `input` as an object, or put
@@ -264,26 +266,13 @@ interface LocalPDFInfo {
   sizeBytes: number;
 }
 
-function isLocalPath(trimmed: string): boolean {
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^file:/i.test(trimmed)) return false;
-  return trimmed.startsWith("/") ||
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    trimmed.startsWith(".\\") ||
-    trimmed.startsWith("..\\") ||
-    trimmed.startsWith("file://") ||
-    trimmed.startsWith("file:") ||
-    trimmed.startsWith("\\\\") ||
-    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
-    (extname(trimmed).toLowerCase() === ".pdf" && !/\s/.test(trimmed));
-}
-
-function resolveLocalPDF(input: string, cwd?: string): LocalPDFInfo | null {
+function localPDFPath(input: string, cwd?: string): string | null {
   const trimmed = input.trim();
-  if (!isLocalPath(trimmed)) return null;
+  const fileUrl = /^file:/i.test(trimmed);
+  if (!fileUrl && /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return null;
 
   let filePath = trimmed;
-  if (trimmed.startsWith("file:")) {
+  if (fileUrl) {
     try {
       filePath = fileURLToPath(trimmed);
     } catch {
@@ -292,8 +281,12 @@ function resolveLocalPDF(input: string, cwd?: string): LocalPDFInfo | null {
   }
 
   if (extname(filePath).toLowerCase() !== ".pdf") return null;
+  return resolve(cwd ?? process.cwd(), filePath);
+}
 
-  const absolutePath = resolve(cwd ?? process.cwd(), filePath);
+function resolveLocalPDF(input: string, cwd?: string): LocalPDFInfo | null {
+  const absolutePath = localPDFPath(input, cwd);
+  if (!absolutePath) return null;
   if (!existsSync(absolutePath)) {
     throw new Error(`File not found: ${absolutePath}`);
   }
@@ -733,19 +726,9 @@ export function createWebAccessFacade(
               localPdfForUpstream = true;
             }
           } else if (batchUrls) {
-            let foundLocal = false;
-            parsed.urls = (parsed.urls as unknown[]).map((entry) => {
-              if (typeof entry !== "string") return entry;
-              const localPdf = resolveLocalPDF(entry, ctx?.cwd);
-              if (!localPdf) return entry;
-              foundLocal = true;
-              return localPdf.absolutePath;
-            });
-            if (foundLocal) {
-              const modeResult = localPDFMode(parsed);
-              if ("error" in modeResult) return modeResult.error;
-              localPdfForUpstream = true;
-            }
+            parsed.urls = (parsed.urls as unknown[]).map((entry) =>
+              typeof entry === "string" ? localPDFPath(entry, ctx?.cwd) ?? entry : entry,
+            );
           }
           if (isLightpandaEligible(parsed)) {
             const result = await tryLightpandaFetch(parsed.url as string, signal, publishResult);
